@@ -105,8 +105,20 @@ export function loadConfig() {
     }
   }
 
+  // Auto-add Anthropic as a direct upstream when ANTHROPIC_API_KEY is set.
+  const anthropicIndices = new Set();
+  const anthropicKey = process.env.ANTHROPIC_API_KEY ?? file.anthropicApiKey;
+  if (anthropicKey) {
+    anthropicIndices.add(upstreams.length);
+    const anthropicBase = (process.env.ANTHROPIC_BASE_URL ?? file.anthropicBaseUrl ?? 'https://api.anthropic.com').replace(/\/+$/, '');
+    // Pad keys so the Anthropic key lines up with its upstream index.
+    while (upstreamApiKeys.length < upstreams.length) upstreamApiKeys.push('-');
+    upstreams.push(`${anthropicBase}/v1`);
+    upstreamApiKeys.push(anthropicKey);
+  }
+
   if (upstreams.length === 0) {
-    throw new Error('No upstreams configured. Set UPSTREAMS (comma/newline-separated base URLs).');
+    throw new Error('No upstreams configured. Set UPSTREAMS (comma/newline-separated base URLs) or ANTHROPIC_API_KEY.');
   }
 
   return normalize({
@@ -141,7 +153,13 @@ export function loadConfig() {
       process.env.MODEL_PROVIDER_ALLOW_FALLBACK ?? file.modelProviderAllowFallback,
       DEFAULTS.modelProviderAllowFallback
     ),
+    anthropicIndices,
   });
+}
+
+/** Is `url` pointing at the Anthropic API? */
+function isAnthropicUrl(url) {
+  try { return /anthropic\.com$/i.test(new URL(url).hostname); } catch { return false; }
 }
 
 function normalize(c) {
@@ -151,11 +169,12 @@ function normalize(c) {
     return k && k !== '-' ? k : '';
   });
 
+  const anthropic = c.anthropicIndices || new Set();
   const upstreams = c.upstreams.map((baseUrl, i) => ({
     id: `upstream-${i + 1}`,
     baseUrl,
     apiKey: keys[i],
-    // Round-robin cursor and per-upstream concurrency live on this object.
+    type: anthropic.has(i) || isAnthropicUrl(baseUrl) ? 'anthropic' : 'openai',
     cursor: 0,
   }));
 

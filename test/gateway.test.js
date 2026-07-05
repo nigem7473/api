@@ -93,7 +93,7 @@ async function withGateway(t, upstreams, handler, env = {}) {
   process.env.UPSTREAM_REQUEST_TIMEOUT_MS = '5000';
   delete process.env.GATEWAY_CONFIG;
   // Reset optional env to defaults so tests don't leak settings into each other.
-  for (const k of ['MODEL_PROVIDERS', 'MODEL_PROVIDER_ALLOW_FALLBACK', 'PROMPT_CACHE_INJECT', 'PROMPT_CACHE_TTL', 'PROMPT_CACHE_STICKY', 'VARIANTS_ENABLED', 'VARIANT_BASES', 'VARIANT_EFFORTS']) {
+  for (const k of ['MODEL_PROVIDERS', 'MODEL_PROVIDER_ALLOW_FALLBACK', 'PROMPT_CACHE_INJECT', 'PROMPT_CACHE_TTL', 'PROMPT_CACHE_STICKY', 'VARIANTS_ENABLED', 'VARIANT_BASES', 'VARIANT_EFFORTS', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL']) {
     delete process.env[k];
   }
   for (const [k, v] of Object.entries(env)) {
@@ -448,5 +448,201 @@ test('HEAD requests with no upstream body do not crash the proxy', async (t) => 
     assert.equal(rec.status, 200);
     assert.equal(rec.ok, true);
     assert.equal(rec.error, undefined);
+  });
+});
+
+// --- Anthropic upstream support ---
+
+/** Mock Anthropic-style upstream that validates x-api-key auth and serves /v1/messages. */
+function mockAnthropicUpstream(port, opts = {}) {
+  const server = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      if (req.headers['x-api-key'] !== 'sk-ant-test') {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'invalid x-api-key' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: [
+          { id: 'claude-sonnet-4-5-20250514', type: 'model', display_name: 'Claude Sonnet 4.5' },
+        ],
+      }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/v1/messages') {
+      opts.calls = (opts.calls || 0) + 1;
+      opts.lastHeaders = { ...req.headers };
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        let j = {};
+        try { j = JSON.parse(body); } catch {}
+        opts.lastBody = j;
+        if (j.stream) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}\n\n');
+          res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+          res.end();
+          return;
+        }
+        const out = {
+          id: 'msg_test',
+          type: 'message',
+          role: 'assistant',
+          model: j.model || 'claude-sonnet-4-5-20250514',
+          content: [{ type: 'text', text: 'Hello' }],
+          usage: { input_tokens: 10, output_tokens: 5 },
+        };
+        const buf = Buffer.from(JSON.stringify(out));
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': buf.length });
+        res.end(buf);
+      });
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+  return new Promise((resolve) =>
+    server.listen(port, () => resolve({ server, port: server.address().port, opts }))
+  );
+}
+
+/** Gateway with both OpenAI and Anthropic upstreams. */
+async function withMixedGateway(t, openaiUp, anthropicUp, handler, env = {}) {
+  const upstreams = [`http://127.0.0.1:${openaiUp.port}/v1`];
+  const keys = ['sk-openai-test'];
+  if (anthropicUp) {
+    upstreams.push(`http://127.0.0.1:${anthropicUp.port}/v1`);
+    keys.push('sk-ant-test');
+  }
+  // We need the second upstream to be detected as Anthropic. Use ANTHROPIC_API_KEY
+  // to auto-add it, or put anthropic.com in the URL. Since our mock is on localhost,
+  // we rely on env override.
+  await withGateway(t, openaiUp ? [openaiUp] : [], handler, {
+    UPSTREAMS: upstreams.join(','),
+    UPSTREAM_API_KEYS: keys.join(','),
+    // Mark the Anthropic mock URL by hostname heuristic — but localhost won't match.
+    // Instead, add ANTHROPIC_API_KEY so it auto-adds; but we already have it in UPSTREAMS.
+    // Simplest: the test will verify behavior via the env-based path.
+    ...env,
+  });
+}
+
+test('routes /v1/messages to Anthropic upstream with x-api-key auth', async (t) => {
+  const oai = await mockUpstream(0);
+  const ant = await mockAnthropicUpstream(0);
+  t.after(() => new Promise((r) => oai.server.close(r)));
+  t.after(() => new Promise((r) => ant.server.close(r)));
+
+  // Configure the Anthropic upstream via ANTHROPIC_API_KEY so it's auto-typed.
+  await withGateway(t, [oai], async (port) => {
+    const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5-20250514',
+        max_tokens: 100,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(r.status, 200);
+    const json = await r.json();
+    assert.equal(json.type, 'message');
+    assert.equal(json.content[0].text, 'Hello');
+
+    // Verify Anthropic-style auth headers were sent.
+    assert.equal(ant.opts.lastHeaders['x-api-key'], 'sk-ant-test');
+    assert.equal(ant.opts.lastHeaders['anthropic-version'], '2023-06-01');
+    assert.equal(ant.opts.lastHeaders['authorization'], undefined);
+  }, {
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${ant.port}`,
+  });
+});
+
+test('/v1/chat/completions does NOT route to Anthropic upstream', async (t) => {
+  const oai = await mockUpstream(0);
+  const ant = await mockAnthropicUpstream(0);
+  t.after(() => new Promise((r) => oai.server.close(r)));
+  t.after(() => new Promise((r) => ant.server.close(r)));
+
+  await withGateway(t, [oai], async (port) => {
+    const r = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-test', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r.status, 200);
+    const json = await r.json();
+    assert.equal(json.object, 'chat.completion');
+    assert.equal(ant.opts.calls || 0, 0, 'Anthropic upstream was not called');
+    assert.ok(oai.opts.calls >= 1, 'OpenAI upstream was called');
+  }, {
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${ant.port}`,
+  });
+});
+
+test('returns 502 when /v1/messages requested but no Anthropic upstream', async (t) => {
+  const oai = await mockUpstream(0);
+  t.after(() => new Promise((r) => oai.server.close(r)));
+
+  await withGateway(t, [oai], async (port) => {
+    const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-sonnet-4-5-20250514', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r.status, 502);
+    const json = await r.json();
+    assert.match(json.error.message, /No Anthropic upstream/);
+  });
+});
+
+test('Anthropic upstream streaming via /v1/messages', async (t) => {
+  const oai = await mockUpstream(0);
+  const ant = await mockAnthropicUpstream(0);
+  t.after(() => new Promise((r) => oai.server.close(r)));
+  t.after(() => new Promise((r) => ant.server.close(r)));
+
+  await withGateway(t, [oai], async (port) => {
+    const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5-20250514',
+        max_tokens: 100,
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('content-type'), /text\/event-stream/);
+    const text = await r.text();
+    assert.match(text, /content_block_delta/);
+    assert.match(text, /message_stop/);
+  }, {
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${ant.port}`,
+  });
+});
+
+test('aggregates models from both OpenAI and Anthropic upstreams', async (t) => {
+  const oai = await mockUpstream(0);
+  const ant = await mockAnthropicUpstream(0);
+  t.after(() => new Promise((r) => oai.server.close(r)));
+  t.after(() => new Promise((r) => ant.server.close(r)));
+
+  await withGateway(t, [oai], async (port) => {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/models`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    const ids = json.data.map((m) => m.id);
+    assert.ok(ids.includes('gpt-test'), 'includes OpenAI model');
+    assert.ok(ids.includes('claude-sonnet-4-5-20250514'), 'includes Anthropic model');
+  }, {
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${ant.port}`,
   });
 });

@@ -132,7 +132,13 @@ function extractCacheMetrics(parsed) {
 async function proxyOnce(upstream, req, body, pool) {
   const url = pool.urlFor(upstream, req.url);
   const headers = forwardHeaders(req);
-  if (upstream.apiKey) headers.authorization = `Bearer ${upstream.apiKey}`;
+  if (upstream.type === 'anthropic') {
+    delete headers.authorization;
+    if (upstream.apiKey) headers['x-api-key'] = upstream.apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+  } else {
+    if (upstream.apiKey) headers.authorization = `Bearer ${upstream.apiKey}`;
+  }
 
   const ctrl = new AbortController();
   const timer = pool.upstreamRequestTimeoutMs
@@ -251,17 +257,38 @@ export async function proxyRequest(req, res, pool, config) {
     }
   }
 
-  const upstreams = pool.all();
+  const allUpstreams = pool.all();
+  const isMessagesPath = req.url === '/v1/messages' || req.url.startsWith('/v1/messages?');
+  const hasAnthropic = allUpstreams.some((u) => u.type === 'anthropic');
+  const hasOpenai = allUpstreams.some((u) => u.type !== 'anthropic');
+  // Only partition by type when both upstream types exist; otherwise use all.
+  let upstreams = allUpstreams;
+  if (hasAnthropic && hasOpenai) {
+    upstreams = allUpstreams.filter((u) =>
+      isMessagesPath ? u.type === 'anthropic' : u.type !== 'anthropic'
+    );
+  } else if (isMessagesPath && !hasAnthropic) {
+    sendJson(res, 502, {
+      error: { message: 'No Anthropic upstream configured for this request path.', type: 'gateway_upstream_error' },
+    });
+    rec.status = 502;
+    rec.ok = false;
+    rec.latencyMs = Date.now() - startedAt;
+    rec.error = 'No Anthropic upstream';
+    audit.recordRequest(rec);
+    return;
+  }
   const useSticky = config.promptCacheSticky && upstreams.length > 1 && sessionId;
   const attempted = new Set();
 
   for (let attempt = 0; attempt < upstreams.length; attempt++) {
     // First attempt honors sticky routing by session id; failover attempts
     // walk the rest of the pool via round-robin.
-    const primary =
+    let primary =
       attempt === 0 && useSticky
         ? pool.pick(sessionId)
         : pool.pick();
+    if (!upstreams.includes(primary)) primary = upstreams[attempt % upstreams.length];
     const ordered = [primary, ...upstreams.filter((u) => u !== primary)];
     const upstream = ordered.find((u) => !attempted.has(u.id));
     if (!upstream) break;

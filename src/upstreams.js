@@ -110,7 +110,12 @@ export class UpstreamPool {
   async #fetchModelsFrom(upstream) {
     const url = this.urlFor(upstream, this.modelsPath);
     const headers = { Accept: 'application/json' };
-    if (upstream.apiKey) headers.Authorization = `Bearer ${upstream.apiKey}`;
+    if (upstream.type === 'anthropic') {
+      if (upstream.apiKey) headers['x-api-key'] = upstream.apiKey;
+      headers['anthropic-version'] = '2023-06-01';
+    } else {
+      if (upstream.apiKey) headers.Authorization = `Bearer ${upstream.apiKey}`;
+    }
 
     const ctrl = new AbortController();
     const timer = this.upstreamRequestTimeoutMs
